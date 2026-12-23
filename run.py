@@ -7,7 +7,7 @@ from pathlib import Path
 # ===== НАСТРОЙКИ =====
 # Список скриптов. Можно указать разные SERIES для каждого.
 # Если у файлов одинаковые имена в разных папках — укажи пути.
-n = 1
+n = 6
 SCRIPTS = [
     ("zz_scripts/async.py", [n]),
     ("zz_scripts/sync.py", [n]),
