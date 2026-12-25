@@ -1,14 +1,17 @@
+
 from pathlib import Path
-import math
 import sys
 
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
 
-# Масса задаётся для каждой серии (имя папки внутри zz_periods).
-# Замени значения на свои; здесь пример в граммах.
+
+# ============================================================
+# НАСТРОЙКИ
+# ============================================================
+
 ROOT = Path("./zz_periods")
+
 MASS_BY_SERIES = {
     "1": 7277.3,
     "2": 6261.8,
@@ -17,174 +20,189 @@ MASS_BY_SERIES = {
     "5": 1851.1,
     "6": 1295.1,
 }
-MASS_UNIT = "г"
-# Какой маятник использовать во всех расчётах
-BALL_TO_USE = 1
 
-TRANSFER_FILE = "transfer_periods_per_experiment.csv"
-SYNC_FILE = "sync_periods_per_experiment.csv"
-ASYNC_FILE = "async_periods_per_experiment.csv"
+FILES = {
+    "solo": "solo_periods_per_experiment.csv",
+    "sync": "sync_periods_per_experiment.csv",
+    "async": "async_periods_per_experiment.csv",
+    "transfer": "transfer_periods_per_experiment.csv",
+}
 
-OUTPUT_PNG = ROOT / "beat_period_vs_mass.png"
-OUTPUT_CSV = ROOT / "beat_period_vs_mass.csv"
+OUTPUT_FILE = ROOT / "all_experiments_combined.csv"
 
 
-def read_csv(path):
+# ============================================================
+# ЗАГРУЗКА
+# ============================================================
+
+def read_kind(series_dir, kind, series):
+    path = series_dir / kind / FILES[kind]
+
     if not path.exists():
-        raise FileNotFoundError(f"Не найден файл: {path}")
-    return pd.read_csv(path)
+        print(f"[НЕТ ФАЙЛА] {path}")
+        return None
 
+    df = pd.read_csv(path)
 
-def filter_used(df):
-    if "used" not in df.columns:
-        return df.copy()
-    used = df["used"]
-    if used.dtype != bool:
-        used = used.astype(str).str.strip().str.lower().isin(
-            {"true", "1", "yes", "да"}
+    # Проверяем необходимые идентификаторы
+    required = {"ball", "exp"}
+
+    if not required.issubset(df.columns):
+        raise ValueError(
+            f"В {path} отсутствуют столбцы {required - set(df.columns)}"
         )
-    return df.loc[used].copy()
 
+    df["ball"] = pd.to_numeric(df["ball"], errors="coerce")
+    df["exp"] = pd.to_numeric(df["exp"], errors="coerce")
 
-def get_period_column(df, description):
-    for col in ("T", "T_ext"):
-        if col in df.columns:
-            values = pd.to_numeric(df[col], errors="coerce")
-            if values.notna().any():
-                return values
-    raise ValueError(
-        f"Не найден столбец периода для {description}; "
-        f"доступные столбцы: {list(df.columns)}"
+    df = df.dropna(subset=["ball", "exp"]).copy()
+
+    df["ball"] = df["ball"].astype(int)
+    df["exp"] = df["exp"].astype(int)
+
+    # Основной период для каждого типа измерения
+    if kind == "transfer":
+        period_col = "T_beat"
+    else:
+        period_col = "T"
+
+    if period_col not in df.columns:
+        raise ValueError(
+            f"В {path} нет столбца периода {period_col}"
+        )
+
+    df[period_col] = pd.to_numeric(
+        df[period_col], errors="coerce"
     )
 
+    # Переименовываем основной период
+    period_names = {
+        "solo": "T_solo",
+        "sync": "T_sync",
+        "async": "T_async",
+        "transfer": "T_transfer",
+    }
 
-def mean_std(values):
-    x = pd.to_numeric(pd.Series(values), errors="coerce").dropna().to_numpy(float)
-    x = x[np.isfinite(x)]
-    if not len(x):
-        return math.nan, math.nan, 0
-    return float(x.mean()), float(x.std(ddof=1)) if len(x) > 1 else 0.0, len(x)
+    df = df.rename(columns={
+        period_col: period_names[kind]
+    })
+
+    # Добавляем префикс ко всем остальным столбцам,
+    # кроме ключей объединения и основного периода.
+    rename = {}
+
+    for col in df.columns:
+        if col not in {"ball", "exp", "series"}:
+            if col != period_names[kind]:
+                rename[col] = f"{kind}_{col}"
+
+    df = df.rename(columns=rename)
+
+    # Серия задаётся из имени папки
+    df["series"] = int(series)
+
+    return df
 
 
-def transfer_stats(series_dir):
-    path = series_dir / "transfer" / TRANSFER_FILE
-    df = filter_used(read_csv(path))
-    if "T_beat" not in df:
-        raise ValueError(f"В {path} нет столбца T_beat")
-    mean, std, n = mean_std(df["T_beat"])
-    return mean, std, n
-
-def sync_async_stats(series_dir):
-    sync = read_csv(series_dir / "sync" / SYNC_FILE)
-    anti = read_csv(series_dir / "async" / ASYNC_FILE)
-
-    # Оставляем только выбранный маятник
-    sync = sync[sync["ball"] == BALL_TO_USE].copy()
-    anti = anti[anti["ball"] == BALL_TO_USE].copy()
-
-    sync = filter_used(sync)
-    anti = filter_used(anti)
-
-    sync["T_sync"] = get_period_column(sync, "sync")
-    anti["T_async"] = get_period_column(anti, "async")
-
-    keys = ["exp"]
-
-    sync = sync.groupby(keys, as_index=False)["T_sync"].mean()
-    anti = anti.groupby(keys, as_index=False)["T_async"].mean()
-
-    paired = sync.merge(anti, on=keys, how="inner")
-
-    if paired.empty:
-        raise ValueError("Не удалось сопоставить sync и async")
-
-    paired["delta_f"] = (
-        1 / paired["T_sync"] - 1 / paired["T_async"]
-    ).abs()
-
-    paired = paired.replace([np.inf, -np.inf], np.nan)
-    paired = paired.dropna(subset=["delta_f"])
-    paired = paired[paired["delta_f"] > 0]
-
-    if paired.empty:
-        raise ValueError("Нет корректных пар sync/async")
-
-    mean_df = paired["delta_f"].mean()
-    T_beat = 1 / mean_df
-
-    if len(paired) > 1:
-        sd_df = paired["delta_f"].std(ddof=1)
-        sem_df = sd_df / np.sqrt(len(paired))
-        sem_T = sem_df / mean_df**2
-    else:
-        sem_T = 0.0
-
-    return T_beat, sem_T, len(paired)
-
+# ============================================================
+# ОСНОВНАЯ ФУНКЦИЯ
+# ============================================================
 
 def main():
     if not ROOT.is_dir():
         raise FileNotFoundError(
-            f"Не найдена папка {ROOT.resolve()}. Запусти скрипт из папки проекта."
+            f"Не найдена папка {ROOT.resolve()}"
         )
 
-    rows = []
+    all_series = []
+
     for series, mass in MASS_BY_SERIES.items():
-        folder = ROOT / series
-        if not folder.is_dir():
-            print(f"[ПРОПУСК] Нет папки {folder}")
+        series_dir = ROOT / series
+
+        if not series_dir.is_dir():
+            print(f"[ПРОПУСК] Нет папки {series_dir}")
             continue
 
-        print(f"Серия {series}, масса {mass} {MASS_UNIT}")
-        try:
-            t_transfer, sd_transfer, n_transfer = transfer_stats(folder)
-            t_modes, sd_modes, n_modes = sync_async_stats(folder)
-        except (FileNotFoundError, ValueError, KeyError) as exc:
-            print(f"[ОШИБКА] {series}: {exc}")
+        print(f"\nСерия {series}, масса {mass} г")
+
+        merged = None
+
+        for kind in ("solo", "sync", "async", "transfer"):
+            df = read_kind(series_dir, kind, series)
+
+            if df is None:
+                continue
+
+            if merged is None:
+                merged = df
+            else:
+                merged = merged.merge(
+                    df,
+                    on=["series", "ball", "exp"],
+                    how="outer",
+                    validate="one_to_one"
+                )
+
+            print(f"  {kind}: {len(df)} измерений")
+
+        if merged is None:
             continue
 
-        rows.append({
-            "series": series,
-            "mass": float(mass),
-            "T_beat_transfer_s": t_transfer,
-            "sd_transfer_s": sd_transfer,
-            "n_transfer": n_transfer,
-            "T_beat_sync_async_s": t_modes,
-            "sd_sync_async_s": sd_modes,
-            "n_sync_async_pairs": n_modes,
-        })
-        print(f"  transfer: {t_transfer:.4f} s (n={n_transfer})")
-        print(f"  sync+async: {t_modes:.4f} s (n={n_modes})")
+        merged["mass_g"] = float(mass)
 
-    if not rows:
-        raise RuntimeError("Нет данных для построения графика.")
+        all_series.append(merged)
 
-    result = pd.DataFrame(rows).sort_values("mass")
-    result.to_csv(OUTPUT_CSV, index=False, encoding="utf-8-sig")
+    if not all_series:
+        raise RuntimeError("Не удалось загрузить ни одной таблицы.")
 
-    fig, ax = plt.subplots(figsize=(10, 6))
-    ax.errorbar(
-        result["mass"], result["T_beat_transfer_s"],
-        yerr=result["sd_transfer_s"], fmt="o-", capsize=4,
-        linewidth=1.8, markersize=7, label="Измерено (transfer)"
+    result = pd.concat(all_series, ignore_index=True)
+
+    # Переставляем основные столбцы в начало
+    first_columns = [
+        "mass_g",
+        "series",
+        "exp",
+        "ball",
+        "T_sync",
+        "T_async",
+        "T_transfer",
+        "T_solo",
+    ]
+
+    other_columns = [
+        col for col in result.columns
+        if col not in first_columns
+    ]
+
+    result = result[
+        [col for col in first_columns if col in result.columns]
+        + other_columns
+    ]
+
+    # Сортировка по массе, эксперименту и шарику
+    result = result.sort_values(
+        ["mass_g", "exp", "ball"]
+    ).reset_index(drop=True)
+
+    result.to_csv(
+        OUTPUT_FILE,
+        index=False,
+        encoding="utf-8-sig"
     )
-    ax.errorbar(
-        result["mass"], result["T_beat_sync_async_s"],
-        yerr=result["sd_sync_async_s"], fmt="s--", capsize=4,
-        linewidth=1.8, markersize=7, label="Вычислено из sync и async"
-    )
 
-    ax.set_xlabel(f"Масса, {MASS_UNIT}")
-    ax.set_ylabel("Период биений, с")
-    ax.set_title("Зависимость периода биений от массы")
-    ax.grid(True, alpha=0.3)
-    ax.legend()
-    fig.tight_layout()
-    fig.savefig(OUTPUT_PNG, dpi=200)
-    plt.show()
+    print("\n" + "=" * 60)
+    print("ГОТОВО")
+    print("=" * 60)
+    print(f"Всего строк: {len(result)}")
+    print(f"Всего столбцов: {len(result.columns)}")
+    print(f"Файл: {OUTPUT_FILE.resolve()}")
 
-    print(f"\nГрафик: {OUTPUT_PNG.resolve()}")
-    print(f"Таблица: {OUTPUT_CSV.resolve()}")
+    print("\nПервые строки:")
+    print(result[first_columns].to_string(index=False))
+
+    print("\nВсе столбцы:")
+    for col in result.columns:
+        print(f"  {col}")
 
 
 if __name__ == "__main__":
